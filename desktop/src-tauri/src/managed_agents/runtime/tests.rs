@@ -1208,6 +1208,17 @@ fn receipt_invalid_when_process_not_running() {
 
 // ── Test helpers ────────────────────────────────────────────────────────────
 
+#[test]
+fn danger_accept_invalid_certs_env_reads_and_clears() {
+    std::env::set_var("BUZZ_RELAY_DANGER_ACCEPT_INVALID_CERTS", "1");
+    assert_eq!(
+        super::danger_accept_invalid_certs_env(),
+        Some("1".to_string())
+    );
+    std::env::remove_var("BUZZ_RELAY_DANGER_ACCEPT_INVALID_CERTS");
+    assert_eq!(super::danger_accept_invalid_certs_env(), None);
+}
+
 fn minimal_record(pubkey: &str) -> crate::managed_agents::ManagedAgentRecord {
     serde_json::from_str(&format!(
         r#"{{

@@ -1,12 +1,17 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use futures_util::{SinkExt, StreamExt};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use serde::{Deserialize, Serialize};
 use tauri::{ipc::Channel, plugin::TauriPlugin, Manager, Runtime};
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio_tungstenite::{
-    connect_async,
+    connect_async_tls_with_config,
     tungstenite::protocol::{frame::coding::CloseCode, CloseFrame, Message},
+    Connector,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -121,15 +126,102 @@ impl WebSocketManager {
     }
 }
 
+/// Dev-only certificate verifier that accepts any server certificate. Enabled by
+/// setting `BUZZ_RELAY_DANGER_ACCEPT_INVALID_CERTS=1` (or `true`/`yes`).
+#[derive(Debug)]
+struct DangerAcceptInvalidCerts(Arc<CryptoProvider>);
+
+impl ServerCertVerifier for DangerAcceptInvalidCerts {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+fn should_accept_invalid_certs() -> bool {
+    should_accept_invalid_certs_value(
+        std::env::var("BUZZ_RELAY_DANGER_ACCEPT_INVALID_CERTS")
+            .ok()
+            .as_deref(),
+    )
+}
+
+fn should_accept_invalid_certs_value(value: Option<&str>) -> bool {
+    value
+        .map(|value| {
+            let value = value.trim();
+            value.eq_ignore_ascii_case("1")
+                || value.eq_ignore_ascii_case("true")
+                || value.eq_ignore_ascii_case("yes")
+        })
+        .unwrap_or(false)
+}
+
+fn dangerous_client_config() -> Result<Arc<ClientConfig>, String> {
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+    let config = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .map_err(|error| error.to_string())?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(DangerAcceptInvalidCerts(provider)))
+        .with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
 async fn open_connection(
     manager: &WebSocketManager,
     url: &str,
     on_message: Channel<serde_json::Value>,
 ) -> Result<Id, String> {
     let connect_cancel = manager.connect_cancel.lock().await.clone();
+    let connector = if should_accept_invalid_certs() && url.starts_with("wss://") {
+        Some(Connector::Rustls(dangerous_client_config()?))
+    } else {
+        None
+    };
     let (socket, _) = tokio::select! {
         _ = connect_cancel.cancelled() => return Err("WebSocket connection cancelled".to_string()),
-        result = tokio::time::timeout(CONNECT_TIMEOUT, connect_async(url)) => result
+        result = tokio::time::timeout(CONNECT_TIMEOUT, connect_async_tls_with_config(url, None, false, connector)) => result
             .map_err(|_| "WebSocket connection timed out".to_string())?
             .map_err(|error| error.to_string())?,
     };
@@ -549,5 +641,104 @@ mod tests {
         .unwrap();
         assert!(healthy_receiver.recv().await.is_some());
         drop(blocked_receiver);
+    }
+
+    // ── dev-only TLS cert-bypass tests ───────────────────────────────────
+
+    #[test]
+    fn should_accept_invalid_certs_values() {
+        assert!(should_accept_invalid_certs_value(Some("1")));
+        assert!(should_accept_invalid_certs_value(Some("true")));
+        assert!(should_accept_invalid_certs_value(Some("yes")));
+        assert!(should_accept_invalid_certs_value(Some("  YES  ")));
+        assert!(should_accept_invalid_certs_value(Some("True")));
+        assert!(!should_accept_invalid_certs_value(Some("0")));
+        assert!(!should_accept_invalid_certs_value(Some("false")));
+        assert!(!should_accept_invalid_certs_value(Some("no")));
+        assert!(!should_accept_invalid_certs_value(Some("")));
+        assert!(!should_accept_invalid_certs_value(None));
+    }
+
+    #[test]
+    fn dangerous_client_config_accepts_self_signed_cert() {
+        let client_config = dangerous_client_config().expect("build dangerous client config");
+        let server_config = build_test_server_config();
+        let server_name = ServerName::try_from("localhost").expect("parse server name");
+        let mut client =
+            rustls::ClientConnection::new(client_config, server_name).expect("create client");
+        let mut server = rustls::ServerConnection::new(server_config).expect("create server");
+        drive_handshake(&mut client, &mut server).expect("TLS handshake");
+        assert!(!client.is_handshaking());
+        assert!(!server.is_handshaking());
+    }
+
+    #[test]
+    fn default_client_config_rejects_self_signed_cert() {
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        let roots = rustls::RootCertStore::empty();
+        let client_config = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+                .with_safe_default_protocol_versions()
+                .expect("client protocol versions")
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+        let server_config = build_test_server_config();
+        let server_name = ServerName::try_from("localhost").expect("parse server name");
+        let mut client =
+            rustls::ClientConnection::new(client_config, server_name).expect("create client");
+        let mut server = rustls::ServerConnection::new(server_config).expect("create server");
+        assert!(
+            drive_handshake(&mut client, &mut server).is_err(),
+            "default client config must reject a self-signed certificate"
+        );
+    }
+
+    fn build_test_server_config() -> Arc<rustls::ServerConfig> {
+        let cert =
+            CertificateDer::from(include_bytes!("../tests/fixtures/selfsigned_cert.der").to_vec());
+        let key = rustls::pki_types::PrivateKeyDer::try_from(
+            include_bytes!("../tests/fixtures/selfsigned_key.der").to_vec(),
+        )
+        .expect("parse server private key");
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("server protocol versions")
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .expect("build server config");
+        Arc::new(config)
+    }
+
+    fn drive_handshake(
+        client: &mut rustls::ClientConnection,
+        server: &mut rustls::ServerConnection,
+    ) -> Result<(), rustls::Error> {
+        let mut c2s = std::io::Cursor::new(Vec::<u8>::new());
+        let mut s2c = std::io::Cursor::new(Vec::<u8>::new());
+        while client.is_handshaking() || server.is_handshaking() {
+            c2s.get_mut().clear();
+            c2s.set_position(0);
+            s2c.get_mut().clear();
+            s2c.set_position(0);
+            client.write_tls(&mut c2s).expect("client write_tls");
+            server.write_tls(&mut s2c).expect("server write_tls");
+            let c2s_bytes = &c2s.get_ref()[..c2s.position() as usize];
+            if !c2s_bytes.is_empty() {
+                server
+                    .read_tls(&mut std::io::Cursor::new(c2s_bytes))
+                    .expect("server read_tls");
+                server.process_new_packets()?;
+            }
+            let s2c_bytes = &s2c.get_ref()[..s2c.position() as usize];
+            if !s2c_bytes.is_empty() {
+                client
+                    .read_tls(&mut std::io::Cursor::new(s2c_bytes))
+                    .expect("client read_tls");
+                client.process_new_packets()?;
+            }
+        }
+        Ok(())
     }
 }

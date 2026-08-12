@@ -194,6 +194,19 @@ fn reserved_keys_include_relay_url() {
     assert!(merged.is_empty());
 }
 
+#[test]
+fn reserved_keys_include_danger_cert_bypass() {
+    // The dev-only TLS bypass must never be overridable from user-provided
+    // persona/agent env — it is only safe when forwarded from the Desktop's
+    // own ambient environment (see runtime.rs).
+    assert!(is_reserved_env_key(
+        "BUZZ_RELAY_DANGER_ACCEPT_INVALID_CERTS"
+    ));
+    let agent = map(&[("BUZZ_RELAY_DANGER_ACCEPT_INVALID_CERTS", "1")]);
+    let merged = merged_user_env(&BTreeMap::new(), &agent);
+    assert!(merged.is_empty());
+}
+
 // ── validate_user_env_keys ─────────────────────────────────────────
 
 #[test]

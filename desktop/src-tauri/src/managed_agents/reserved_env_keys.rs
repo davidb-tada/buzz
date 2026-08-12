@@ -36,6 +36,12 @@ pub(crate) const RESERVED_ENV_KEYS: &[&str] = &[
     // Relay URL: overriding would let a malicious config redirect the
     // agent to an attacker-controlled relay.
     "BUZZ_RELAY_URL",
+    // Dev-only TLS cert bypass: overriding would let a malicious persona/
+    // workspace config silently disable certificate verification on the
+    // agent's relay connection, opening it to MITM. Only forwarded from the
+    // Desktop's own ambient process environment (see runtime.rs), never from
+    // user-configurable persona env_vars.
+    "BUZZ_RELAY_DANGER_ACCEPT_INVALID_CERTS",
     // Code-execution surface: overriding would let the user run arbitrary
     // binaries/args as the agent process.
     "BUZZ_ACP_AGENT_COMMAND",

@@ -530,6 +530,13 @@ pub fn spawn_agent_child(
     command.env("RUST_LOG", child_rust_log_filter());
     command.env("BUZZ_PRIVATE_KEY", &record.private_key_nsec);
     command.env("BUZZ_RELAY_URL", &effective_relay_url);
+    // Dev-only: forwarded from the Desktop's own ambient environment (never
+    // from user-configurable persona env_vars — see RESERVED_ENV_KEYS) so
+    // `BUZZ_RELAY_DANGER_ACCEPT_INVALID_CERTS=1 just dev` also applies to
+    // spawned buzz-acp agent pools, not just the Desktop's own relay socket.
+    if let Some(value) = danger_accept_invalid_certs_env() {
+        command.env("BUZZ_RELAY_DANGER_ACCEPT_INVALID_CERTS", value);
+    }
     command.env("BUZZ_ACP_LAZY_POOL", if lazy { "true" } else { "false" });
     command.env("BUZZ_ACP_AGENT_COMMAND", &resolved_agent_command);
     command.env("BUZZ_ACP_AGENT_ARGS", agent_args.join(","));
@@ -929,6 +936,10 @@ fn child_rust_log_filter() -> String {
         Ok(existing) if !existing.trim().is_empty() => format!("{existing},buzz_acp=info"),
         _ => "buzz_acp=info".to_string(),
     }
+}
+
+fn danger_accept_invalid_certs_env() -> Option<String> {
+    std::env::var("BUZZ_RELAY_DANGER_ACCEPT_INVALID_CERTS").ok()
 }
 
 pub fn start_managed_agent_process(

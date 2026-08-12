@@ -457,7 +457,7 @@ export class RelayClient {
       this.reconnectWaiters.settle();
     } catch (error) {
       this.reconnectWaiters.settle(
-        this.normalizeRelayError(error, "Relay reconnect failed."),
+        normalizeRelayError(error, "Relay reconnect failed."),
       );
       throw error;
     }
@@ -539,7 +539,7 @@ export class RelayClient {
       void this.handleWsMessage(message, generation).catch((error) => {
         if (generation !== this.connectionGeneration) return;
         this.resetConnection(
-          this.normalizeRelayError(error, "Relay connection errored."),
+          normalizeRelayError(error, "Relay connection errored."),
         );
       });
     });
@@ -585,7 +585,7 @@ export class RelayClient {
       this.stallWatchdog.start();
       this.emitReconnectIfNeeded();
     } catch (error) {
-      const connectionError = this.normalizeRelayError(
+      const connectionError = normalizeRelayError(
         error,
         "Failed to connect to relay.",
       );
@@ -662,15 +662,11 @@ export class RelayClient {
     });
   }
 
-  private normalizeRelayError(error: unknown, fallbackMessage: string) {
-    return error instanceof Error ? error : new Error(fallbackMessage);
-  }
-
   private recoverFromSocketFailure(
     error: unknown,
     fallbackMessage: string,
   ): Error {
-    const normalizedError = this.normalizeRelayError(error, fallbackMessage);
+    const normalizedError = normalizeRelayError(error, fallbackMessage);
     this.resetConnection(normalizedError);
     return normalizedError;
   }
@@ -982,7 +978,7 @@ export class RelayClient {
         .then(() => this.reconnectWaiters.settle())
         .catch((error) => {
           this.reconnectWaiters.settle(
-            this.normalizeRelayError(error, "Relay reconnect failed."),
+            normalizeRelayError(error, "Relay reconnect failed."),
           );
           this.scheduleReconnect();
         });
@@ -1083,4 +1079,17 @@ export class RelayClient {
       this.scheduleReconnect();
     }
   }
+}
+
+export function normalizeRelayError(
+  error: unknown,
+  fallbackMessage: string,
+): Error {
+  if (error instanceof Error) {
+    return error;
+  }
+  if (typeof error === "string" && error.length > 0) {
+    return new Error(error);
+  }
+  return new Error(fallbackMessage);
 }
